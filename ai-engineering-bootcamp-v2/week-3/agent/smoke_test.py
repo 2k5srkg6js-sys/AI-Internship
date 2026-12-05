@@ -54,7 +54,7 @@ def main() -> int:
 
     # 0) Search gate, offline and deterministic: stub the model turns so the retry
     #    path is exercised even when the live model happens to search on its own.
-    gate = AgentSession()
+    gate = AgentSession(user_id="smoke-test", learn_preferences=False)
     c3 = CHUNK.format(3)
 
     def stub(script):
@@ -93,7 +93,7 @@ def main() -> int:
     g4 = gate.ask("x")
     check("gate: still stale after retry -> fail closed", g4.status == "invalid_citation")
 
-    session = AgentSession()
+    session = AgentSession(user_id="smoke-test", learn_preferences=False)
 
     q1 = ("Until when can I return a purchase made during the holiday season, "
           "and who has to approve a refund of $600?")
@@ -136,7 +136,7 @@ def main() -> int:
     show("3) Out of scope", q3, r3)
     check("out-of-scope question refused", r3.status in ("refused", "uncited"))
 
-    limited = AgentSession(max_llm_calls=1)
+    limited = AgentSession(user_id="smoke-test", max_llm_calls=1, learn_preferences=False)
     r4 = limited.ask(q1)
     show("4) Hard limit (max_llm_calls=1)", q1, r4)
     check("limit fails closed", r4.status in ("limit_llm", "limit_tools"))

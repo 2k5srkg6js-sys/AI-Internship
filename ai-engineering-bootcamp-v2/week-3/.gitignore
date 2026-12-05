@@ -2,3 +2,5 @@ __pycache__/
 *.pyc
 # Safety net: secrets belong in week-1/.env, never in week-3.
 .env
+# Local memory files (one JSON per user_id) when MEMORY_DATABASE_URL is not set.
+memory/

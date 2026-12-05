@@ -1,0 +1,46 @@
+# Render Blueprint for the week-3 KB research agent (Streamlit). NEW service,
+# independent of the week-1 FastAPI service, which this file does not mention.
+#
+# This file is NOT at the repo root on purpose: when creating the Blueprint,
+# set "Blueprint Path" to: ai-engineering-bootcamp-v2/week-3/agent/render.yaml
+#
+# Secrets use `sync: false`: Render asks for the values once, when the Blueprint
+# is created. Never put values in this file.
+services:
+  - type: web
+    name: kb-research-agent-week3
+    runtime: python
+    plan: free
+    rootDir: ai-engineering-bootcamp-v2/week-3/agent
+    buildCommand: pip install -r requirements.txt
+    startCommand: streamlit run streamlit_app.py --server.port $PORT --server.address 0.0.0.0 --server.headless true
+    healthCheckPath: /_stcore/health
+    autoDeployTrigger: commit
+    # tools.py imports ../../week-1/rag.py and vector_store.py. Render does not
+    # redeploy on changes outside rootDir unless they are listed here.
+    buildFilter:
+      paths:
+        - ai-engineering-bootcamp-v2/week-3/agent/**
+        - ai-engineering-bootcamp-v2/week-1/rag.py
+        - ai-engineering-bootcamp-v2/week-1/vector_store.py
+    envVars:
+      # Not secret: runtime settings.
+      - key: PYTHON_VERSION
+        value: 3.12.10
+      - key: PORT
+        value: "10000"
+      # Secrets: entered in the dashboard.
+      - key: GOOGLE_API_KEY
+        sync: false
+      - key: OPENAI_API_KEY
+        sync: false
+      - key: PINECONE_API_KEY
+        sync: false
+      - key: PINECONE_INDEX_NAME
+        sync: false
+      - key: MEMORY_DATABASE_URL
+        sync: false
+      # Optional (defaults in brackets); add in the dashboard only if needed:
+      #   PINECONE_NAMESPACE  [Pinecone default namespace]
+      #   AGENT_MODEL         [gemini-2.5-flash]
+      #   MEMORY_LEARN        [1; 0 turns off learning preferences]

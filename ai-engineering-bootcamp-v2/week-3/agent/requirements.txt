@@ -1,5 +1,20 @@
-# Week 3 agent. Also needs the week-1 dependencies (used by week-1/rag.py and vector_store.py).
-# From the repo root:
-#   pip install -r ai-engineering-bootcamp-v2/week-1/requirements.txt -r ai-engineering-bootcamp-v2/week-3/agent/requirements.txt
+# Everything the week-3 agent + Streamlit UI needs, including the week-1 code it
+# imports (week-1/rag.py, week-1/vector_store.py). Used by the Render service.
+# Pinned to the versions the tests passed with (Python 3.12).
+#   pip install -r ai-engineering-bootcamp-v2/week-3/agent/requirements.txt
+
+# Agent
 google-adk==2.15.1
 google-genai==2.34.0
+
+# UI
+streamlit==1.67.0
+
+# Retrieval (week-1/rag.py, week-1/vector_store.py)
+openai==3.49.0
+pinecone==10.3.0
+langchain-text-splitters==1.1.3
+python-dotenv==1.2.4
+
+# Durable memory (agent/memory.py): Postgres driver, required on Render
+psycopg[binary]==3.3.9

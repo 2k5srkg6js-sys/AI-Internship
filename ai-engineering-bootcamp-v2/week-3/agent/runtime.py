@@ -18,12 +18,22 @@ chunk_id, and every cited chunk_id must have been returned by the tool in this
 same turn (so follow-ups must search again instead of reusing old answers).
 Otherwise the answer is replaced by a refusal (fail closed). The guard checks
 provenance, not whether a chunk semantically supports the sentence.
+
+Memory (agent/memory.py + agent/memory_writer.py), per user_id:
+- Before the turn, in ask(): the user's stored preferences (answer_language,
+  answer_format) are appended to the system prompt under "What you know about
+  this user". They shape language and format only; they are never evidence.
+- After the turn, in ask(), once, on the final result: the USER'S message alone
+  (never retrieved chunks, never the model's answer) is sent to a small
+  extraction call that proposes at most 2 writes; code gates them. Every
+  accepted and rejected write is logged in the trace (kind "memory").
 """
 
 from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import logging
 import os
 import re
 import threading
@@ -38,8 +48,12 @@ from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
 
-from .agent import REFUSAL_PREFIX, root_agent
+from . import memory, memory_writer
+from .agent import INSTRUCTION, MODEL, REFUSAL_PREFIX, root_agent
 
+log = logging.getLogger("agent.runtime")
+
+DEFAULT_USER_ID = "demo-user"
 MAX_LLM_CALLS = 8
 MAX_TOOL_CALLS = 10
 TURN_TIMEOUT_S = 120
@@ -79,7 +93,8 @@ STALE_CITATION_NUDGE = (
     "User's last question: {question}"
 )
 
-_SECRET_VARS = ("GOOGLE_API_KEY", "OPENAI_API_KEY", "PINECONE_API_KEY", "INGEST_DEMO_TOKEN")
+_SECRET_VARS = ("GOOGLE_API_KEY", "OPENAI_API_KEY", "PINECONE_API_KEY", "INGEST_DEMO_TOKEN",
+                "MEMORY_DATABASE_URL")
 
 
 def _redact(text: str) -> str:
@@ -100,6 +115,8 @@ class AgentResult:
     cited_ids: list[str] = field(default_factory=list)
     detail: str | None = None
     retried: bool = False  # True if the search gate forced a second attempt
+    # Gate decisions for this turn: {key, value, reason, decision, gate}
+    memory_writes: list[dict[str, Any]] = field(default_factory=list)
 
 
 class _LoopThread:
@@ -127,15 +144,23 @@ class AgentSession:
 
     def __init__(
         self,
+        user_id: str = DEFAULT_USER_ID,
         max_llm_calls: int = MAX_LLM_CALLS,
         max_tool_calls: int = MAX_TOOL_CALLS,
+        learn_preferences: bool | None = None,
     ) -> None:
+        self.user_id = memory.validate_user_id(user_id)  # letters, digits, - and _ only
         self.max_llm_calls = max_llm_calls
         self.max_tool_calls = max_tool_calls
-        self.user_id = "local-user"
+        self.learn_preferences = (memory_writer.extraction_enabled()
+                                  if learn_preferences is None else learn_preferences)
+        self._memory_block = ""  # set in ask() before every turn
+        # Per-session copy of the agent whose instruction is computed per request,
+        # so it can carry this user's preferences. root_agent stays unchanged for `adk web`.
+        self._agent = root_agent.clone(update={"instruction": self._instruction})
         self._loop = _LoopThread()
         self._service = InMemorySessionService()
-        self._runner = Runner(agent=root_agent, app_name=APP_NAME, session_service=self._service)
+        self._runner = Runner(agent=self._agent, app_name=APP_NAME, session_service=self._service)
         session = self._loop.run(
             self._service.create_session(app_name=APP_NAME, user_id=self.user_id,
                                          session_id=uuid.uuid4().hex),
@@ -146,6 +171,67 @@ class AgentSession:
 
     # ------------------------------------------------------------------ public
     def ask(self, question: str, timeout: float = TURN_TIMEOUT_S) -> AgentResult:
+        # Before the turn: this user's preferences go into the system prompt.
+        before = self._load_memory()
+        result = self._answer(question, timeout)
+        result.trace = before + result.trace
+        # After the turn, once, on the FINAL result only: learn from the user's message.
+        result.memory_writes = self._learn_from_user_message(question)
+        result.trace.extend(self._memory_trace(d) for d in result.memory_writes)
+        return result
+
+    # ------------------------------------------------------------------ memory
+    def _instruction(self, _ctx: Any) -> str:
+        """ADK InstructionProvider: base rules + this user's stored preferences."""
+
+        return INSTRUCTION + self._memory_block
+
+    def _load_memory(self) -> list[dict[str, Any]]:
+        try:
+            facts = memory.get_memory(self.user_id)
+        except Exception as exc:  # memory is optional: answer without it, never crash the turn
+            self._memory_block = ""
+            msg = _redact(f"{type(exc).__name__}: {exc}")[:200]
+            return [{"kind": "memory", "text": f"Memory unavailable ({msg}); answering without preferences."}]
+        self._memory_block = memory_writer.render_memory_block(facts)
+        shown = ", ".join(f"{k}={v['value']}" for k, v in sorted(facts.items())) or "none stored"
+        return [{"kind": "memory", "text": f"Loaded preferences for {self.user_id}: {shown}"}]
+
+    def _learn_from_user_message(self, user_message: str) -> list[dict[str, Any]]:
+        """Propose (model, user message only) -> gate (code) -> write accepted facts."""
+
+        if not self.learn_preferences or not memory_writer.has_preference_cue(user_message):
+            return []
+        try:
+            proposals = memory_writer.propose(user_message, MODEL)
+        except Exception as exc:  # fail closed: no writes
+            msg = _redact(f"{type(exc).__name__}: {exc}")[:200]
+            d = {"key": "-", "value": "-", "reason": "extraction call failed",
+                 "decision": "rejected", "gate": msg}
+            memory_writer.log_decision(self.user_id, d)
+            return [d]
+        decisions = memory_writer.gate(proposals, user_message)
+        for d in decisions:
+            if d["decision"] == "accepted":
+                try:
+                    memory.remember(self.user_id, d["key"], d["value"], source="user")
+                except Exception as exc:
+                    d.update(decision="rejected",
+                             gate=_redact(f"write failed: {type(exc).__name__}: {exc}")[:200])
+            memory_writer.log_decision(self.user_id, d)
+        return decisions
+
+    @staticmethod
+    def _memory_trace(d: dict[str, Any]) -> dict[str, Any]:
+        return {"kind": "memory",
+                "text": f"{d['decision'].upper()} write {d['key']}={d['value']!r} "
+                        f"(model reason: {d['reason']}; gate: {d['gate']})",
+                "write": d}
+
+    # ------------------------------------------------------------ turn (unchanged)
+    def _answer(self, question: str, timeout: float) -> AgentResult:
+        """Search gate + citation guard; the pre-memory body of ask()."""
+
         deadline = time.monotonic() + timeout
         try:
             first = self._loop.run(
